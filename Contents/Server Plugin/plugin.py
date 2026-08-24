@@ -40,6 +40,12 @@ class Plugin(indigo.PluginBase):
         self.last_states = {}
         self.battery_refresh_tasks = {}  # Track battery refresh tasks
         self.heartbeat_tasks = {}  # Track hub heartbeat tasks
+        # Set before the try so every self.loop/self.thread access elsewhere
+        # (_schedule, shutdown) has something defined to check against, rather
+        # than raising AttributeError from whichever call site happens to run
+        # next if the thread fails to start below.
+        self.loop = None
+        self.thread = None
         try:
             self.loop = asyncio.new_event_loop()
             self.thread = Thread(target=self.run_loop, daemon=True)
@@ -48,6 +54,28 @@ class Plugin(indigo.PluginBase):
         except Exception:
             self.logger.exception("Failed to start async loop")
         indigo.server.log("Exiting __init__...")
+
+    def _schedule(self, coro) -> Optional["asyncio.Future"]:
+        """Schedule a coroutine onto the plugin's background event loop.
+
+        Every hub/shade action goes through here instead of calling
+        ``asyncio.run_coroutine_threadsafe`` directly, so a failure to start
+        the loop thread in ``__init__`` produces one clear logged error per
+        attempted action instead of an ``AttributeError`` from whichever of
+        the dozen call sites happens to run first.
+
+        Args:
+            coro: The coroutine to schedule.
+
+        Returns:
+            Optional[asyncio.Future]: The scheduled future, or None if the
+                background loop isn't running.
+        """
+        if self.loop is None or self.thread is None or not self.thread.is_alive():
+            self.logger.error("Async event loop is not running - cannot process this request (see startup log for why)")
+            coro.close()  # avoid a "coroutine was never awaited" warning
+            return None
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
     def run_loop(self) -> None:
         """Run this plugin's dedicated asyncio event loop forever.
@@ -97,6 +125,11 @@ class Plugin(indigo.PluginBase):
             if not task.done():
                 task.cancel()
         self.heartbeat_tasks.clear()
+        if self.loop is None:
+            # __init__'s loop thread never started, so there's nothing
+            # running to stop - just drop the (never-connected) hub objects.
+            self.hubs.clear()
+            return
         # Stop all hub connections cleanly before killing the loop
         stop_futures = [asyncio.run_coroutine_threadsafe(hub.stop(), self.loop) for hub in self.hubs.values()]
         for future in stop_futures:
@@ -127,7 +160,7 @@ class Plugin(indigo.PluginBase):
             self.logger.debug(f"Hub IP from device props: {hub_ip}")
             if hub_ip:
                 dev.updateStateOnServer("hubStatus", "Connecting...")
-                asyncio.run_coroutine_threadsafe(self.connect_to_hub(dev.id, hub_ip), self.loop)
+                self._schedule(self.connect_to_hub(dev.id, hub_ip))
             else:
                 self.logger.error(f"No hub IP specified for {dev.name}!")
         elif dev.deviceTypeId == "shadeDevice":
@@ -135,7 +168,7 @@ class Plugin(indigo.PluginBase):
             self.shades[shade_id] = dev.id
             self.logger.info(f"Shade device started: {shade_id}")
             self.logger.debug(f"Initial states for {dev.name}: {dev.states}")
-            asyncio.run_coroutine_threadsafe(self.poll_shade_status(dev), self.loop)
+            self._schedule(self.poll_shade_status(dev))
 
     def deviceStopComm(self, dev: indigo.Device) -> None:
         """Stop communication with a device when it's disabled/deleted.
@@ -198,7 +231,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Cancelled heartbeat task for hub {dev.id}")
             del self.heartbeat_tasks[dev.id]
         # Stop the hub's websocket connection/background task
-        asyncio.run_coroutine_threadsafe(hub.stop(), self.loop)
+        self._schedule(hub.stop())
         self.logger.info(f"Stopping hub connection for {dev.name}")
         del self.hubs[dev.id]
         dev.updateStateOnServer("hubStatus", "Disconnected")
@@ -222,7 +255,7 @@ class Plugin(indigo.PluginBase):
         self.logger.info(f"Reconnecting hub {dev.name}...")
         self._disconnect_hub(dev)
         dev.updateStateOnServer("hubStatus", "Connecting...")
-        asyncio.run_coroutine_threadsafe(self.connect_to_hub(dev.id, hub_ip), self.loop)
+        self._schedule(self.connect_to_hub(dev.id, hub_ip))
 
     def deviceUpdated(self, origDev: indigo.Device, newDev: indigo.Device) -> None:
         """Reconnect a hub device if its IP address was changed while connected.
@@ -241,7 +274,7 @@ class Plugin(indigo.PluginBase):
             self._disconnect_hub(newDev)
             if new_ip:
                 newDev.updateStateOnServer("hubStatus", "Connecting...")
-                asyncio.run_coroutine_threadsafe(self.connect_to_hub(newDev.id, new_ip), self.loop)
+                self._schedule(self.connect_to_hub(newDev.id, new_ip))
 
     def validateDeviceConfigUi(self, valuesDict: indigo.Dict, typeId: str, devId: int) -> tuple:
         """Validate the New/Edit Device dialog before it's allowed to save.
@@ -425,42 +458,62 @@ class Plugin(indigo.PluginBase):
             self.logger.warning(f"Hub heartbeat skipped for {hub_dev_id} - hub not found")
             return
         consecutive_failures = 0
-        if hub.connected:
-            self.logger.debug(f"Hub heartbeat for {hub_dev_id} - connected on startup")
-            self._set_hub_status(hub_dev_id, connected=True)
-        else:
-            self.logger.warning(f"Hub at {hub_dev_id} unresponsive on startup")
-            consecutive_failures += 1
-            self._set_hub_status(hub_dev_id, connected=False)
-        while hub_dev_id in self.hubs:
-            await asyncio.sleep(30)  # 30 seconds
-            hub = self.hubs.get(hub_dev_id)
-            if not hub:
-                self.logger.warning(f"Hub heartbeat stopped for {hub_dev_id} - hub removed")
-                break
+        try:
             if hub.connected:
-                if consecutive_failures:
-                    self.logger.info(f"Hub heartbeat for {hub_dev_id} - connection recovered")
-                consecutive_failures = 0
-                self.logger.debug(f"Hub heartbeat for {hub_dev_id} - connected")
+                self.logger.debug(f"Hub heartbeat for {hub_dev_id} - connected on startup")
                 self._set_hub_status(hub_dev_id, connected=True)
-                continue
-            consecutive_failures += 1
-            self.logger.warning(
-                f"Hub at {hub_dev_id} unresponsive ({consecutive_failures}/{max_consecutive_failures})"
-            )
-            self._set_hub_status(hub_dev_id, connected=False)
-            if consecutive_failures >= max_consecutive_failures:
-                if hub_dev_id in indigo.devices:
-                    dev = indigo.devices[hub_dev_id]
-                    self.logger.warning(
-                        f"Hub {dev.name} unresponsive for {max_consecutive_failures * 30}s - auto-reconnecting..."
-                    )
-                    self.reconnectHub(None, dev)
-                else:
-                    self.logger.error(f"Cannot auto-reconnect hub {hub_dev_id}: device not found")
-                # connect_to_hub() starts a fresh heartbeat task for this hub, so stop this one.
-                break
+            else:
+                self.logger.warning(f"Hub at {hub_dev_id} unresponsive on startup")
+                consecutive_failures += 1
+                self._set_hub_status(hub_dev_id, connected=False)
+        except Exception:
+            # Isolated to this one-time startup check - fall through into the
+            # watchdog loop below either way, rather than letting a startup
+            # failure here prevent the recurring watchdog from ever running.
+            self.logger.exception(f"Hub heartbeat startup check failed for {hub_dev_id} - continuing to watchdog loop")
+        while hub_dev_id in self.hubs:
+            try:
+                await asyncio.sleep(30)  # 30 seconds
+                hub = self.hubs.get(hub_dev_id)
+                if not hub:
+                    self.logger.warning(f"Hub heartbeat stopped for {hub_dev_id} - hub removed")
+                    break
+                if hub.connected:
+                    if consecutive_failures:
+                        self.logger.info(f"Hub heartbeat for {hub_dev_id} - connection recovered")
+                    consecutive_failures = 0
+                    self.logger.debug(f"Hub heartbeat for {hub_dev_id} - connected")
+                    self._set_hub_status(hub_dev_id, connected=True)
+                    continue
+                consecutive_failures += 1
+                self.logger.warning(
+                    f"Hub at {hub_dev_id} unresponsive ({consecutive_failures}/{max_consecutive_failures})"
+                )
+                self._set_hub_status(hub_dev_id, connected=False)
+                if consecutive_failures >= max_consecutive_failures:
+                    if hub_dev_id in indigo.devices:
+                        dev = indigo.devices[hub_dev_id]
+                        self.logger.warning(
+                            f"Hub {dev.name} unresponsive for {max_consecutive_failures * 30}s - auto-reconnecting..."
+                        )
+                        self.reconnectHub(None, dev)
+                    else:
+                        self.logger.error(f"Cannot auto-reconnect hub {hub_dev_id}: device not found")
+                    # connect_to_hub() starts a fresh heartbeat task for this hub, so stop this one.
+                    break
+            except asyncio.CancelledError:
+                # Real cancellation (e.g. _disconnect_hub cancelling this task) -
+                # must propagate, not be swallowed as "just another error".
+                self.logger.debug(f"Hub heartbeat task for hub {hub_dev_id} was cancelled")
+                raise
+            except Exception:
+                # Without this, an unexpected exception here would kill this
+                # fire-and-forget asyncio task silently - asyncio only logs
+                # "Task exception was never retrieved" to stderr, never to
+                # Indigo's log - permanently losing this hub's auto-reconnect
+                # watchdog with no visible trace. Log it and keep watching
+                # instead of letting one bad tick end the watchdog for good.
+                self.logger.exception(f"Hub heartbeat error for hub {hub_dev_id} - watchdog continuing")
 
     def _should_log_changes(self, dev: indigo.Device) -> bool:
         """Whether this shade's per-device 'log changes' checkbox is enabled (defaults on).
@@ -652,32 +705,32 @@ class Plugin(indigo.PluginBase):
                                 brightness = int(default_brightness)
                                 if 1 <= brightness <= 100:
                                     target_closed_percent = 100 - brightness
-                                    asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, target=target_closed_percent), self.loop)
+                                    self._schedule(self.move_shade(shade, dev, target=target_closed_percent))
                                 else:
                                     self.logger.error(f"Default brightness {default_brightness} out of range (1-100)")
-                                    asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, fully_open=True), self.loop)
+                                    self._schedule(self.move_shade(shade, dev, fully_open=True))
                             except ValueError:
                                 self.logger.error(f"Invalid default brightness value: {default_brightness}")
-                                asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, fully_open=True), self.loop)
+                                self._schedule(self.move_shade(shade, dev, fully_open=True))
                         else:
-                            asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, fully_open=True), self.loop)
+                            self._schedule(self.move_shade(shade, dev, fully_open=True))
                     elif action.deviceAction == indigo.kDeviceAction.TurnOff:
-                        asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, fully_close=True), self.loop)
+                        self._schedule(self.move_shade(shade, dev, fully_close=True))
                     elif action.deviceAction == indigo.kDeviceAction.SetBrightness:
                         target_closed_percent = 100 - action.actionValue
-                        asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, target=target_closed_percent), self.loop)
+                        self._schedule(self.move_shade(shade, dev, target=target_closed_percent))
                     elif action.deviceAction == indigo.kDeviceAction.BrightenBy:
                         current_brightness = dev.states.get("brightnessLevel", 0)
                         new_brightness = min(100, current_brightness + action.actionValue)
                         target_closed_percent = 100 - new_brightness
-                        asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, target=target_closed_percent), self.loop)
+                        self._schedule(self.move_shade(shade, dev, target=target_closed_percent))
                     elif action.deviceAction == indigo.kDeviceAction.DimBy:
                         current_brightness = dev.states.get("brightnessLevel", 0)
                         new_brightness = max(0, current_brightness - action.actionValue)
                         target_closed_percent = 100 - new_brightness
-                        asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, target=target_closed_percent), self.loop)
+                        self._schedule(self.move_shade(shade, dev, target=target_closed_percent))
                     elif action.deviceAction == indigo.kDeviceAction.RequestStatus:
-                        asyncio.run_coroutine_threadsafe(self.poll_shade_status(dev), self.loop)
+                        self._schedule(self.poll_shade_status(dev))
                     if self._should_log_changes(dev):
                         self.logger.info(f"Shade {dev.name}: {action.deviceAction}")
                 else:
@@ -697,7 +750,7 @@ class Plugin(indigo.PluginBase):
         if hub:
             shade = hub.rollers.get(shade_id)
             if shade:
-                asyncio.run_coroutine_threadsafe(self.move_shade(shade, dev, stop=True), self.loop)
+                self._schedule(self.move_shade(shade, dev, stop=True))
                 if self._should_log_changes(dev):
                     self.logger.info(f"Shade {dev.name}: Stop")
             else:
