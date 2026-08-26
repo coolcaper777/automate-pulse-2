@@ -4,6 +4,10 @@
         <Name>Reconnect Hub</Name>
         <CallbackMethod>reconnectHub</CallbackMethod>
     </Action>
+    <Action id="requestHubStatus" deviceFilter="self.pulseHub">
+        <Name>Send Status Request</Name>
+        <CallbackMethod>requestHubStatus</CallbackMethod>
+    </Action>
     <Action id="stopShade" deviceFilter="self.shadeDevice">
         <Name>Stop Shade</Name>
         <CallbackMethod>stopShade</CallbackMethod>

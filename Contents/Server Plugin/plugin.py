@@ -168,7 +168,7 @@ class Plugin(indigo.PluginBase):
             self.shades[shade_id] = dev.id
             self.logger.info(f"Shade device started: {shade_id}")
             self.logger.debug(f"Initial states for {dev.name}: {dev.states}")
-            self._schedule(self.poll_shade_status(dev))
+            self._schedule(self.poll_shade_status(dev, announce=False))
 
     def deviceStopComm(self, dev: indigo.Device) -> None:
         """Stop communication with a device when it's disabled/deleted.
@@ -256,6 +256,56 @@ class Plugin(indigo.PluginBase):
         self._disconnect_hub(dev)
         dev.updateStateOnServer("hubStatus", "Connecting...")
         self._schedule(self.connect_to_hub(dev.id, hub_ip))
+
+    def actionControlUniversal(self, action: indigo.PluginAction, dev: indigo.Device) -> None:
+        """Handle a native universal action (Send Status Request) on a shade or hub.
+
+        Indigo dispatches "Send Status Request" here (via
+        ``indigo.kUniversalAction.RequestStatus``) for every device class it
+        knows how to build a status-request control for, including the
+        built-in "dimmer" class our shades use - not through
+        ``actionControlDimmerRelay``.
+
+        Args:
+            action (indigo.PluginAction): The universal action to perform.
+            dev (indigo.Device): The shade or Pulse 2 Hub device the action applies to.
+        """
+        if action.deviceAction != indigo.kUniversalAction.RequestStatus:
+            return
+        if dev.deviceTypeId == "pulseHub":
+            self._request_hub_status(dev)
+        elif dev.deviceTypeId == "shadeDevice":
+            if self._should_log_changes(dev):
+                self.logger.info(f"Shade {dev.name}: status requested")
+            self._schedule(self.poll_shade_status(dev))
+
+    def requestHubStatus(self, action: indigo.PluginAction, dev: indigo.Device) -> None:
+        """Device action: refresh a hub's own status (and its shades) on demand.
+
+        Custom device types (like the hub) don't get Indigo's automatic
+        "Send Status Request" control the way built-in classes (dimmer,
+        relay, sensor, ...) do, so this is exposed as a regular plugin
+        action instead - see the "Send Status Request" entry in Actions.xml.
+
+        Args:
+            action (indigo.PluginAction): The triggering Indigo action.
+            dev (indigo.Device): The Pulse 2 Hub device to refresh.
+        """
+        self._request_hub_status(dev)
+
+    def _request_hub_status(self, dev: indigo.Device) -> None:
+        """Shared implementation for refreshing a hub's status on demand.
+
+        Args:
+            dev (indigo.Device): The Pulse 2 Hub device to refresh.
+        """
+        hub = self.hubs.get(dev.id)
+        if hub:
+            self.logger.info(f"Hub {dev.name}: status requested")
+            self._set_hub_status(dev.id, connected=hub.connected)
+            self._schedule(self.poll_hub(dev.id))
+        else:
+            self.logger.error(f"Hub {dev.name}: status request failed - hub not connected")
 
     def deviceUpdated(self, origDev: indigo.Device, newDev: indigo.Device) -> None:
         """Reconnect a hub device if its IP address was changed while connected.
@@ -627,11 +677,17 @@ class Plugin(indigo.PluginBase):
         else:
             self.logger.debug("Hub not found, skipping poll")
 
-    async def poll_shade_status(self, dev: indigo.Device) -> None:
+    async def poll_shade_status(self, dev: indigo.Device, announce: bool = True) -> None:
         """Refresh a single shade device's state from its current hub-side status.
 
         Args:
             dev (indigo.Device): The shade device to refresh.
+            announce (bool): Whether to log the outcome at info/error level.
+                False for the best-effort nudge in ``deviceStartComm``, where
+                the hub routinely hasn't finished connecting yet and a miss
+                here is expected, not an error; True for an explicit
+                "Send Status Request" button press, where the user wants
+                confirmation either way.
         """
         shade_id = dev.pluginProps.get("shadeID", "")
         hub = next((hub for hub in self.hubs.values() if shade_id in hub.rollers), None)
@@ -641,6 +697,19 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Polling shade status for {dev.name} (ID: {shade_id})")
                 self.update_shade_state(dev, shade)
                 self.last_states[shade_id] = getattr(shade, 'closed_percent', 0)
+                if announce and self._should_log_changes(dev):
+                    position = 100 - getattr(shade, 'closed_percent', 0)
+                    battery_percent = getattr(shade, 'battery_percent', None)
+                    signal = getattr(shade, 'signal', None)
+                    self.logger.info(
+                        f"Shade {dev.name}: position {position}%, "
+                        f"battery {battery_percent if battery_percent is not None else 'unknown'}%, "
+                        f"signal {signal if signal is not None else 'unknown'} dBm"
+                    )
+            elif announce:
+                self.logger.error(f"Shade {dev.name}: status request failed - shade {shade_id} not found in hub")
+        elif announce:
+            self.logger.error(f"Shade {dev.name}: status request failed - no hub found for shade {shade_id}")
 
     _ACTION_LABELS = {"up": "Opening", "down": "Closing", "stopped": "Stopped"}
 
@@ -729,8 +798,6 @@ class Plugin(indigo.PluginBase):
                         new_brightness = max(0, current_brightness - action.actionValue)
                         target_closed_percent = 100 - new_brightness
                         self._schedule(self.move_shade(shade, dev, target=target_closed_percent))
-                    elif action.deviceAction == indigo.kDeviceAction.RequestStatus:
-                        self._schedule(self.poll_shade_status(dev))
                     if self._should_log_changes(dev):
                         self.logger.info(f"Shade {dev.name}: {action.deviceAction}")
                 else:
