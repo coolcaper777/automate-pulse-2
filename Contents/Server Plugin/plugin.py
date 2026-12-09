@@ -492,7 +492,11 @@ class Plugin(indigo.PluginBase):
             dev.updateStatesOnServer(states)
             dev.setErrorStateOnServer(None)
         else:
-            dev.updateStateOnServer("hubStatus", "Disconnected")
+            # Only write on the change: every state write moves the device's
+            # last-communication time, and this runs on every heartbeat while
+            # the hub is down, which made a dead hub look recently heard from.
+            if dev.states.get("hubStatus") != "Disconnected":
+                dev.updateStateOnServer("hubStatus", "Disconnected")
             dev.setErrorStateOnServer("Unresponsive")
 
     async def hub_heartbeat(self, hub_dev_id: int) -> None:
