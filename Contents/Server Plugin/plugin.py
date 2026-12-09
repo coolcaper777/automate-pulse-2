@@ -190,6 +190,10 @@ class Plugin(indigo.PluginBase):
         Args:
             dev (indigo.Device): The device that was deleted.
         """
+        # The base class stops the device's communication on delete, which
+        # runs deviceStopComm and so _disconnect_hub for a deleted hub.
+        # Without this call a deleted hub's connection stayed open.
+        super().deviceDeleted(dev)
         self.logger.debug(f"deviceDeleted called for device: {dev.name} (type: {dev.deviceTypeId})")
         if dev.deviceTypeId == "shadeDevice":
             shade_id = dev.pluginProps.get("shadeID", "")
